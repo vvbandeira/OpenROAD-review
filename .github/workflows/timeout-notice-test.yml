@@ -1,0 +1,55 @@
+name: Timeout notice test
+
+# Throwaway test for a fork. It runs the merged action with a 1-minute limit
+# against a model endpoint that accepts connections and never answers, then
+# checks that the pull request got the timeout notice. It needs no API key.
+on:
+  pull_request:
+    types: [opened, reopened, ready_for_review]
+
+permissions:
+  contents: read
+  pull-requests: write
+  checks: write
+  issues: write
+
+jobs:
+  timeout:
+    if: github.repository != 'The-OpenROAD-Project/OpenROAD-review'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - name: Make the model endpoint hang
+        run: |
+          echo "127.0.0.1 generativelanguage.googleapis.com" | sudo tee -a /etc/hosts
+          cat > "${RUNNER_TEMP}/hang.py" <<'PY'
+          import socket
+          server = socket.create_server(("127.0.0.1", 443))
+          held = []
+          while True:
+              held.append(server.accept())
+              print("connection", len(held), flush=True)
+          PY
+          # shellcheck disable=SC2024 # the log belongs to the runner user
+          sudo nohup python3 "${RUNNER_TEMP}/hang.py" > "${RUNNER_TEMP}/hang.log" 2>&1 &
+          sleep 2
+          timeout 5 bash -c '</dev/tcp/generativelanguage.googleapis.com/443'
+
+      - name: Review with a 1-minute limit
+        uses: The-OpenROAD-Project/OpenROAD-review@4cd5138247fb9d4b8d7a1715e1af80d91f160154
+        with:
+          timeout_minutes: "1"
+          gemini_api_key: not-a-real-key
+
+      - name: Check the timeout notice
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          cat "${RUNNER_TEMP}/hang.log"
+          # More than the probe above: the review reached the endpoint.
+          test "$(wc -l < "${RUNNER_TEMP}/hang.log")" -ge 2
+          gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR}/reviews" --paginate --jq '.[].body' > reviews.txt
+          cat reviews.txt
+          grep -F "Review timed out." reviews.txt
+          grep -F "actions/runs/${GITHUB_RUN_ID}" reviews.txt
